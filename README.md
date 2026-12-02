@@ -1,6 +1,3 @@
-> ⚠️ **PROPRIETARY & CONFIDENTIAL**  
-> This repository contains the architectural implementation of the Inditrade AI pipeline. While the core algorithmic architecture and ensemble weights (`.pkl`) are provided for **strict portfolio evaluation purposes only**, access to live proprietary data streams and automated re-training triggers have been restricted to protect intellectual property.
-
 # 📈 Inditrade AI | Global Trade Intelligence Engine
 
 **🌍 Live Site:** [https://inditrade.vercel.app/](https://inditrade.vercel.app/)
