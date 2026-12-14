@@ -1,16 +1,16 @@
 {
-  "index_timestamp": "2026-12-07T14:01:19.324244",
-  "total_documents": 7026,
+  "index_timestamp": "2026-12-14T19:50:28.019211",
+  "total_documents": 7195,
   "chunking": {
     "strategy": "paragraph-aware, overlapping",
     "max_chunk_chars": 1600,
     "overlap_chars": 200,
-    "parents_split_into_chunks": 730
+    "parents_split_into_chunks": 764
   },
   "doc_types_breakdown": {
     "DGFT_Policy": 4817,
     "DGFT_OCR": 891,
-    "PIB_Press_Release": 1318
+    "PIB_Press_Release": 1487
   },
   "dense_index": {
     "engine": "Qdrant Persistent Disk Storage",
@@ -18,7 +18,7 @@
     "collection_name": "trade_policy_compliance",
     "embedding_model": "BAAI/bge-small-en-v1.5",
     "vector_dimension": 384,
-    "points_count": 7026
+    "points_count": 7195
   },
   "sparse_index": {
     "engine": "BM25Okapi",
