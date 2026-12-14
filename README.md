@@ -30,7 +30,7 @@ The existing production artifacts are retained while this correction is evaluate
 - **Automated Cloud Retraining:** Configured with a monthly GitHub Actions scheduled workflow (`retrain_models.yml`) that fetches fresh indicators, retrains ML models on cloud, and commits updated artifacts automatically.
 - **Premium Fintech UI/UX:** A responsive, dark-mode themed interactive dashboard built in Next.js, featuring dynamic GeoJSON mapping (`react-simple-maps`), framer-motion animations, and interactive analytics.
 - **Forecast validation:** Past-only predictor contract and year-blocked CV; promotion remains blocked on source-grain repair and honest evaluation.
-- **Vanijya Chat (Hybrid RAG):** An embedded assistant answering natural-language questions over trade documents — dense + BM25 retrieval fused with Reciprocal Rank Fusion over 5,062 indexed chunks (0.917 hit@5, 0.881 MRR@10 on 300 judged queries). `Vanijya` is the chat layer's name; the platform is Inditrade AI.
+- **Vanijya Chat (Hybrid RAG):** An embedded assistant answering natural-language questions over trade documents — dense + BM25 retrieval fused with Reciprocal Rank Fusion. The index holds 7,026 documents (`data/cache/rag_index_meta.json`, 7 December 2026); the September evaluation below ran against the 5,062-document index of that date. On 300 judged queries it scored 0.917 document-level hit@5 and 0.881 document-level MRR@10, and 0.847 chunk-level hit@5 and 0.786 chunk-level MRR@10 (`reports/rag_eval_hybrid_chunked_docjudge.json`). `Vanijya` is the chat layer's name; the platform is Inditrade AI.
 
 ---
 
