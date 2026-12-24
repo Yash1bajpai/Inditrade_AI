@@ -15,6 +15,100 @@ from src.utils.data_cache import load_parquet
 logger = logging.getLogger("api.forecast")
 router = APIRouter()
 
+# Column sets per read path. The trade frame carries 96 columns; the dashboard
+# endpoints read a handful of them, so asking pyarrow for only those keeps the
+# cached frame small (see src/utils/data_cache.py).
+TRADE_DATASET = "data/processed/trade_features.parquet"
+MODEL_META_PATH = "models/xgboost_trade_forecast_meta.json"
+
+COLS_QUALITY = ["partnerCode", "flowCode", "period", "partner2Code", "customsCode", "motCode"]
+COLS_COMBINATIONS = ["partnerCode", "cmdCode", "period", "primaryValue"]
+COLS_SIGNATURE = ["partnerCode", "cmdCode", "primaryValue"]
+COLS_HISTORY = ["partnerCode", "cmdCode", "period", "primaryValue", "flowCode"]
+COLS_YEAR_BREAKDOWN = ["partnerCode", "cmdCode", "period", "primaryValue"]
+COLS_COUNTRY_SERIES = ["partnerCode", "cmdCode", "period", "primaryValue", "flowCode"]
+
+
+def _trade_dataset_path():
+    return os.getenv("CANDIDATE_TRADE_FEATURES") or TRADE_DATASET
+
+
+def _partner_key(series):
+    """'251.0' / 251 -> '251', matching the partner codes used in the API."""
+    return series.apply(lambda x: str(x).split('.')[0])
+
+
+def _commodity_key(series):
+    """'1' / 1.0 -> '01', matching the zero-padded HS codes used in the API."""
+    return series.apply(lambda x: str(x).split('.')[0].zfill(2))
+
+
+def _served_dataset_columns():
+    """Column names of the served parquet without reading its rows.
+
+    Returns None when the schema cannot be read (missing or unreadable file), so
+    callers fall back to the loaded model's own check.
+    """
+    path = _trade_dataset_path()
+    try:
+        import pyarrow.parquet as pq
+        return list(pq.read_schema(path).names)
+    except Exception as e:
+        logger.warning(f"Could not read the trade dataset schema at {path}: {e}")
+        return None
+
+
+def _declared_model_contract():
+    """(feature_names, feature_contract) from the model metadata sidecar.
+
+    Reading the small JSON costs nothing next to unpickling the 93MB XGBoost
+    model, and it is what load_model() itself attaches as xgboost_model['meta']
+    and what the training run wrote next to the pickle.
+    """
+    try:
+        with open(MODEL_META_PATH, "r") as f:
+            meta = json.load(f)
+        features = [str(f) for f in (meta.get("feature_names") or [])]
+        if not features:
+            return None
+        return features, meta.get("feature_contract")
+    except Exception as e:
+        logger.warning(f"Model metadata unavailable for the serving pre-flight ({e}).")
+        return None
+
+
+def _refuse_missing_model_inputs(absent):
+    logger.error(f"Forecast refused: loaded data lacks model features {absent}")
+    raise HTTPException(
+        status_code=503,
+        detail="Forecast unavailable: the loaded model has not been validated on the repaired dataset "
+               f"(missing model inputs: {', '.join(absent)}).",
+    )
+
+
+def _preflight_feature_contract():
+    """Refuse a forecast the loaded dataset cannot serve, before loading the model.
+
+    The same refusal already exists further down using the model's own feature
+    list; this cheap pre-check reads the metadata sidecar and the parquet schema
+    so a request that is going to 503 never pins ~93MB of XGBoost in the
+    container. Past-only models build their inputs from history instead, so
+    they are left to the in-body check.
+    """
+    contract = _declared_model_contract()
+    if contract is None:
+        return
+    features, feature_contract = contract
+    if feature_contract == "past_only_calendar_lags_v1":
+        return
+    columns = _served_dataset_columns()
+    if columns is None:
+        return
+    absent = [feat for feat in features if feat not in columns]
+    if absent:
+        _refuse_missing_model_inputs(absent)
+
+
 class ForecastRequest(BaseModel):
     usd_inr: float
     crude_price: float
@@ -56,7 +150,7 @@ def get_data_quality():
     """Measured dataset coverage; do not infer freshness from a successful job."""
     try:
         candidate_path = os.getenv("CANDIDATE_TRADE_FEATURES")
-        df = load_parquet(candidate_path or "data/processed/trade_features.parquet")
+        df = load_parquet(candidate_path or TRADE_DATASET, columns=COLS_QUALITY)
         manifest = None
         if candidate_path:
             manifest = json.loads(Path(os.environ["CANDIDATE_COVERAGE_MANIFEST"]).read_text())
@@ -93,30 +187,37 @@ def get_valid_combinations():
         return combo_cache
         
     try:
-        df = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
+        df = load_parquet(_trade_dataset_path(), columns=COLS_COMBINATIONS)
         MIN_COMBO_TOTAL_USD = 50_000_000
         MIN_COMBO_YEARS = 3
-        
-        df['pStr'] = df['partnerCode'].apply(lambda x: str(x).split('.')[0])
-        df['cStr'] = df['cmdCode'].apply(lambda x: str(x).split('.')[0].zfill(2))
-        
-        # Exclude India 356/699
-        df = df[~df['pStr'].isin(['356', '699'])]
-        
-        grouped = df.groupby(['pStr', 'cStr']).agg(
+
+        p_str = _partner_key(df['partnerCode'])
+        c_str = _commodity_key(df['cmdCode'])
+
+        # Exclude India 356/699. Work on a narrow frame: the cached trade frame
+        # is shared across requests and must never be assigned to.
+        keep = ~p_str.isin(['356', '699'])
+        work = pd.DataFrame({
+            'pStr': p_str[keep],
+            'cStr': c_str[keep],
+            'primaryValue': df.loc[keep, 'primaryValue'],
+            'period': df.loc[keep, 'period'],
+        })
+
+        grouped = work.groupby(['pStr', 'cStr']).agg(
             total_usd=('primaryValue', 'sum'),
             years_count=('period', 'nunique')
         ).reset_index()
-        
+
         valid = grouped[(grouped['total_usd'] >= MIN_COMBO_TOTAL_USD) & (grouped['years_count'] >= MIN_COMBO_YEARS)]
         valid_map = {}
         for _, row in valid.iterrows():
             valid_map.setdefault(row['pStr'], []).append(row['cStr'])
-            
+
         partners_set = set(valid_map.keys())
-        partner_totals = df[df['pStr'].isin(partners_set)].groupby('pStr')['primaryValue'].sum().reset_index()
+        partner_totals = work[work['pStr'].isin(partners_set)].groupby('pStr')['primaryValue'].sum().reset_index()
         partner_totals = partner_totals.sort_values(by='primaryValue', ascending=False)
-        
+
         partners = []
         for _, row in partner_totals.iterrows():
             c = row['pStr']
@@ -139,7 +240,7 @@ def get_latest_trade_value(partner_code: str, commodity_code: str) -> float:
     both route into the HTTP 400 explanation path, never a 500.
     """
     try:
-        df = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
+        df = load_parquet(_trade_dataset_path(), columns=COLS_COMBINATIONS)
     except Exception as e:
         logger.warning(f"get_latest_trade_value: could not read trade features: {e}")
         return 0.0
@@ -148,8 +249,8 @@ def get_latest_trade_value(partner_code: str, commodity_code: str) -> float:
         p_code = str(partner_code).split('.')[0]
         c_code = str(commodity_code).split('.')[0].zfill(2)
 
-        pStr = df['partnerCode'].apply(lambda x: str(x).split('.')[0])
-        cStr = df['cmdCode'].apply(lambda x: str(x).split('.')[0].zfill(2))
+        pStr = _partner_key(df['partnerCode'])
+        cStr = _commodity_key(df['cmdCode'])
 
         matched = df[(pStr == p_code) & (cStr == c_code)]
         if matched.empty:
@@ -217,15 +318,19 @@ def resolve_partner_code(code: str) -> str:
 def get_partner_signature(partner_code: str):
     try:
         p_code_str = resolve_partner_code(partner_code)
-        df = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
-        df['pStr'] = df['partnerCode'].apply(lambda x: str(x).split('.')[0])
-        df['cStr'] = df['cmdCode'].apply(lambda x: str(x).split('.')[0].zfill(2))
-        
-        df_partner = df[df['pStr'] == p_code_str]
-        if df_partner.empty:
+        df = load_parquet(_trade_dataset_path(), columns=COLS_SIGNATURE)
+        p_str = _partner_key(df['partnerCode'])
+        c_str = _commodity_key(df['cmdCode'])
+
+        keep = p_str == p_code_str
+        if not keep.any():
             return []
-            
-        top = df_partner.groupby('cStr')['primaryValue'].sum().reset_index()
+
+        work = pd.DataFrame({
+            'cStr': c_str[keep],
+            'primaryValue': df.loc[keep, 'primaryValue'],
+        })
+        top = work.groupby('cStr')['primaryValue'].sum().reset_index()
         top = top.sort_values(by='primaryValue', ascending=False).head(5)
         
         res = []
@@ -240,7 +345,7 @@ def get_partner_signature(partner_code: str):
 @router.get("/history")
 def get_global_history(partner_code: Optional[str] = None, commodity_code: Optional[str] = None):
     try:
-        df = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
+        df = load_parquet(_trade_dataset_path(), columns=COLS_HISTORY)
     except Exception as e:
         # Distinguish "the dataset is missing/unreadable" (a server fault) from
         # "the query matched no rows" (a valid empty result).
@@ -285,7 +390,7 @@ def get_year_breakdown(year: int, group_by: str, partner_code: Optional[str] = N
         )
 
     try:
-        df = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
+        df = load_parquet(_trade_dataset_path(), columns=COLS_YEAR_BREAKDOWN)
         df = df[df['period'] == year]
         if partner_code:
             p_code_str = resolve_partner_code(partner_code)
@@ -295,15 +400,18 @@ def get_year_breakdown(year: int, group_by: str, partner_code: Optional[str] = N
             
         if df.empty: return []
         
-        df['pStr'] = df['partnerCode'].apply(lambda x: str(x).split('.')[0])
-        df['cStr'] = df['cmdCode'].apply(lambda x: str(x).split('.')[0].zfill(2))
+        work = pd.DataFrame({
+            'pStr': _partner_key(df['partnerCode']),
+            'cStr': _commodity_key(df['cmdCode']),
+            'primaryValue': df['primaryValue'],
+        })
             
         if group_by == 'partner':
             group_col, map_dict = 'pStr', PARTNER_MAP
         else:
             group_col, map_dict = 'cStr', CMD_MAP
             
-        agg = df.groupby(group_col)['primaryValue'].sum().reset_index()
+        agg = work.groupby(group_col)['primaryValue'].sum().reset_index()
         agg = agg.sort_values(by='primaryValue', ascending=False).head(10)
         
         res = []
@@ -319,14 +427,14 @@ def get_year_breakdown(year: int, group_by: str, partner_code: Optional[str] = N
 def get_country_series(partner_code: str):
     try:
         p_code_str = resolve_partner_code(partner_code)
-        df = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
-        df['pStr'] = df['partnerCode'].apply(lambda x: str(x).split('.')[0])
-        df['cStr'] = df['cmdCode'].apply(lambda x: str(x).split('.')[0].zfill(2))
-        
-        df = df[df['pStr'] == p_code_str]
-        if df.empty:
+        df = load_parquet(_trade_dataset_path(), columns=COLS_COUNTRY_SERIES)
+        keep = _partner_key(df['partnerCode']) == p_code_str
+        if not keep.any():
             return {"yearly": [], "top_commodities": []}
-            
+
+        df = df.loc[keep]
+        c_str = _commodity_key(df['cmdCode'])
+        
         flow_col = next((c for c in df.columns if c.lower() in ['flowcode', 'tradeflow', 'flow']), None)
         
         yearly_rows = []
@@ -342,7 +450,10 @@ def get_country_series(partner_code: str):
             
         yearly_res = sorted(yearly_rows, key=lambda x: int(x["year"]))
             
-        top = df.groupby("cStr")["primaryValue"].sum().reset_index().sort_values(by="primaryValue", ascending=False).head(5)
+        top = pd.DataFrame({
+            'cStr': c_str,
+            'primaryValue': df['primaryValue'],
+        }).groupby("cStr")["primaryValue"].sum().reset_index().sort_values(by="primaryValue", ascending=False).head(5)
         top_cmds = [{"code": r["cStr"], "name": CMD_MAP.get(r["cStr"], r["cStr"]), "value_billions": float(r["primaryValue"]/1e9)} for _, r in top.iterrows()]
         
         return {"yearly": yearly_res, "top_commodities": top_cmds}
@@ -352,11 +463,9 @@ def get_country_series(partner_code: str):
 
 @router.post("/")
 def get_forecast(req: ForecastRequest):
-    load_model()
-    if xgboost_model == "FAILED":
-        raise HTTPException(status_code=503, detail="Forecast model is unavailable.")
-
-    # Pre-flight check G1
+    # Cheap pre-flight first. The combo check and the dataset/model feature
+    # contract can refuse a request without unpickling the ~93MB model into a
+    # container that only has 512MB in total.
     global combo_cache
     if combo_cache is None:
         get_valid_combinations()
@@ -369,10 +478,14 @@ def get_forecast(req: ForecastRequest):
         if p_code in combo_cache.get("map", {}):
             valid_cmds = combo_cache["map"][p_code]
             try:
-                df = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
-                df['pStr'] = df['partnerCode'].apply(lambda x: str(x).split('.')[0])
-                df['cStr'] = df['cmdCode'].apply(lambda x: str(x).split('.')[0].zfill(2))
-                df_filt = df[(df['pStr'] == p_code) & (df['cStr'].isin(valid_cmds))]
+                df = load_parquet(_trade_dataset_path(), columns=COLS_SIGNATURE)
+                p_str = _partner_key(df['partnerCode'])
+                c_str = _commodity_key(df['cmdCode'])
+                keep = (p_str == p_code) & (c_str.isin(valid_cmds))
+                df_filt = pd.DataFrame({
+                    'cStr': c_str[keep],
+                    'primaryValue': df.loc[keep, 'primaryValue'],
+                })
                 top_for_partner = df_filt.groupby('cStr')['primaryValue'].sum().sort_values(ascending=False).head(3)
                 suggested = [{"code": c, "name": CMD_MAP.get(c, c)} for c in top_for_partner.index]
             except Exception as e:
@@ -390,6 +503,15 @@ def get_forecast(req: ForecastRequest):
                 }
             )
 
+    # Same refusal as the in-body feature check below, taken from the model's
+    # metadata sidecar and the parquet schema, so a doomed request never loads
+    # the model.
+    _preflight_feature_contract()
+
+    load_model()
+    if xgboost_model == "FAILED":
+        raise HTTPException(status_code=503, detail="Forecast model is unavailable.")
+
     try:
         import numpy as np
 
@@ -403,11 +525,11 @@ def get_forecast(req: ForecastRequest):
         # would be a fabricated value outside the validated contract.
         input_data = {feat: (float('nan') if past_only else 0.0) for feat in expected_features}
 
-        df_hist = load_parquet(os.getenv("CANDIDATE_TRADE_FEATURES") or "data/processed/trade_features.parquet")
-        df_hist['pStr'] = df_hist['partnerCode'].apply(lambda x: str(x).split('.')[0])
-        df_hist['cStr'] = df_hist['cmdCode'].apply(lambda x: str(x).split('.')[0].zfill(2))
-        
-        df_filtered = df_hist[(df_hist['pStr'] == p_code) & (df_hist['cStr'] == c_code)]
+        df_hist = load_parquet(_trade_dataset_path())
+        p_str = _partner_key(df_hist['partnerCode'])
+        c_str = _commodity_key(df_hist['cmdCode'])
+
+        df_filtered = df_hist[(p_str == p_code) & (c_str == c_code)]
         if df_filtered.empty:
             raise HTTPException(status_code=400, detail="No historical data for this combination, try another")
 
@@ -465,12 +587,7 @@ def get_forecast(req: ForecastRequest):
             # trained on, so a forecast from it would be a number nobody validated.
             absent = [feat for feat in expected_features if feat not in df_hist.columns]
             if absent:
-                logger.error(f"Forecast refused: loaded data lacks model features {absent}")
-                raise HTTPException(
-                    status_code=503,
-                    detail="Forecast unavailable: the loaded model has not been validated on the repaired dataset "
-                           f"(missing model inputs: {', '.join(absent)}).",
-                )
+                _refuse_missing_model_inputs(absent)
                 
             latest_row = df_filtered.sort_values(by="period").iloc[-1]
             
