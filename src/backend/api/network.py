@@ -28,7 +28,12 @@ def load_network_data():
                 df = df[df['node_type'] == 'partner'].copy()
 
             try:
-                feature_df = load_parquet("data/processed/trade_features.parquet")
+                # Only the columns the graph needs: the trade frame carries 96,
+                # and the cached copy is shared by every request.
+                feature_df = load_parquet(
+                    "data/processed/trade_features.parquet",
+                    columns=["partnerCode", "partnerDesc", "flowCode", "primaryValue"],
+                )
                 vol_map = feature_df.groupby("partnerDesc")["primaryValue"].sum().to_dict()
                 
                 # Calculate dynamic top exports and imports
@@ -125,7 +130,10 @@ def get_country_history(country: str):
     try:
         import pandas as pd
 
-        df = load_parquet("data/processed/trade_features.parquet")
+        df = load_parquet(
+            "data/processed/trade_features.parquet",
+            columns=["partnerCode", "partnerDesc", "period", "primaryValue", "cmdDesc"],
+        )
 
         if country.isdigit():
             country_df = df[df['partnerCode'].astype(str) == country]
