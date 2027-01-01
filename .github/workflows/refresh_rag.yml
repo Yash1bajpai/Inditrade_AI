@@ -72,6 +72,7 @@ jobs:
       - name: Archive dense index and publish corpus
         run: |
           tar -czf /tmp/rag-dense-index.tar.gz -C data/cache qdrant_index
+          python .github/scripts/record_dense_sha.py
           gh release upload data-v1 /tmp/rag-dense-index.tar.gz data/processed/*jsonl --clobber
           if compgen -G 'data/raw/forex_macro/*.csv' > /dev/null; then
             gh release upload data-v1 data/raw/forex_macro/*.csv --clobber

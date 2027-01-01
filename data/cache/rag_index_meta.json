@@ -18,7 +18,8 @@
     "collection_name": "trade_policy_compliance",
     "embedding_model": "BAAI/bge-small-en-v1.5",
     "vector_dimension": 384,
-    "points_count": 7425
+    "points_count": 7425,
+    "artifact_sha256": "e3c0f3b0d418d8bac232bf5abd9dcc23181c149840be3b6b3f79ee636a39c809"
   },
   "sparse_index": {
     "engine": "BM25Okapi",

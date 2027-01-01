@@ -3,12 +3,13 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import Document, VectorParams, Distance, PointStruct
 from qdrant_client.http.models import (CreateAliasOperation, CreateAlias,
                                        DeleteAliasOperation, DeleteAlias)
+from dense_sync_inputs import load_expected_artifact_sha, load_expected_points, verify_artifact_sha
 
 URL = os.environ["QDRANT_URL"].rstrip("/")
 KEY = os.environ["QDRANT_API_KEY"]
 TAR = "/tmp/rag-dense-index.tar.gz"
-EXPECTED_SHA = "e3c0f3b0d418d8bac232bf5abd9dcc23181c149840be3b6b3f79ee636a39c809"
-EXPECTED_POINTS = 7425                    # 2026-12-28 refresh corpus (7,425 chunks)
+EXPECTED_SHA = load_expected_artifact_sha("data/cache/rag_index_meta.json")
+EXPECTED_POINTS = load_expected_points("data/cache/rag_index_meta.json")
 SERVING = "trade_policy_e5_small_v1"      # name the live backend queries
 STAGING = "trade_policy_e5_small_v1_stg"  # built and validated before any switch
 BACKUP  = "trade_policy_e5_small_v1_bak"  # exact vector copy of serving; survives serving deletion
@@ -28,7 +29,8 @@ def set_alias(cloud, alias, target):
 
 sha = hashlib.sha256(open(TAR, "rb").read()).hexdigest()
 print("tarball sha256:", sha)
-assert sha == EXPECTED_SHA, "artifact mismatch - abort before any mutation"
+verify_artifact_sha(sha, EXPECTED_SHA)
+print("artifact SHA matches tracked metadata")
 
 tmp = tempfile.mkdtemp()
 with tarfile.open(TAR) as t:
