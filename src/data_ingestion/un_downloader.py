@@ -142,9 +142,10 @@ class ComtradeFetcher:
                 raise ValueError(f"Source count unavailable; all API keys failed (HTTP {status})")
             raise ValueError(f"Source count unavailable (probe HTTP {status}); completeness cannot be verified")
 
-    def fetch_slice(self, partner_code, year, flow_code):
+    def fetch_slice(self, partner_code, year, flow_code, freq_code="A"):
         """
-        Fetches a single slice: Reporter=699 (India), Partner=partner_code, Year=year, Flow=flow_code, HS 2-digit (AG2).
+        Fetch one HS-2 slice. Annual callers pass YYYY; monthly callers pass YYYYMM
+        and freq_code="M". The default stays annual for the existing refresh path.
         """
         key = self.get_active_key()
         if not key:
@@ -155,7 +156,7 @@ class ComtradeFetcher:
             df = comtradeapicall.getFinalData(
                 subscription_key=key,
                 typeCode="C",
-                freqCode="A",
+                freqCode=freq_code,
                 clCode="HS",
                 period=str(year),
                 reporterCode=REPORTER_INDIA,
@@ -206,7 +207,7 @@ class ComtradeFetcher:
                 else:
                     return None, f"403/429_EXHAUSTED: {err_str}"
             else:
-                print(f"[FETCH ERROR] Partner {partner_code} ({TOP_20_PARTNERS.get(str(partner_code), '')}) | Year {year} | Flow {flow_code} -> {err_str}")
+                print(f"[FETCH ERROR] Partner {partner_code} ({TOP_20_PARTNERS.get(str(partner_code), '')}) | Period {year} | Flow {flow_code} -> {err_str}")
                 return pd.DataFrame(), f"ERROR: {err_str}"
 
 def run_test_fetch(partner_code="842", year="2023", flow_code="M"):
