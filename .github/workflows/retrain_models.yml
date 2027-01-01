@@ -18,7 +18,7 @@ concurrency:
 jobs:
   retrain:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.ref == 'refs/heads/experiment/monthly-comtrade-2026' && 100 || 45 }}
     # The retrain job only reads. Publishing stays in the gated publish job.
     permissions:
       contents: read
