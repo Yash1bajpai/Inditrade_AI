@@ -4,15 +4,17 @@ This deliberately leaves the annual refresh script unchanged. Monthly trade
 records are annualized into an isolated input parquet so the existing feature
 builder can show whether they enter the 2026 feature rows. Nothing is published.
 """
+import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import pandas as pd
+import urllib3
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.data_ingestion.forex_macro_fetcher import fetch_and_verify_all
 from src.data_ingestion.un_downloader import (
     ComtradeFetcher,
     OUTPUT_PARQUET,
@@ -23,6 +25,47 @@ from src.feature_engineering.trade_features import build_trade_features
 YEAR = 2026
 SLEEP_SECONDS = 1.5
 SUM_COLUMNS = ("primaryValue", "cifvalue", "fobvalue", "netWgt", "grossWgt", "qty", "altQty")
+
+
+def probe_monthly_count(fetcher: ComtradeFetcher, partner_code: str, period: str, flow_code: str) -> tuple[int, int | None]:
+    """Read the exact monthly slice's raw HTTP status and count after an empty data result."""
+    response = urllib3.PoolManager().request(
+        "GET",
+        "https://comtradeapi.un.org/data/v1/get/C/M/HS",
+        fields={
+            "reportercode": "699",
+            "flowCode": flow_code,
+            "period": period,
+            "cmdCode": "AG2",
+            "partnerCode": str(partner_code),
+            "partner2Code": "0",
+            "customsCode": "C00",
+            "motCode": "0",
+            "countOnly": "true",
+            "subscription-key": fetcher.get_active_key(),
+        },
+        timeout=30,
+    )
+    count = None
+    try:
+        payload = json.loads(response.data.decode("utf-8"))
+        if isinstance(payload, dict) and "count" in payload:
+            count = int(payload["count"])
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return int(response.status), count
+
+
+def create_test_macro_fixture(directory: str) -> None:
+    """Make a temporary macro input solely to exercise the existing feature builder."""
+    macro_dir = Path(directory)
+    macro_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "Date": [f"{year}-01-01" for year in range(2015, YEAR + 1)],
+            "Close": [float(year - 2014) for year in range(2015, YEAR + 1)],
+        }
+    ).to_csv(macro_dir / "monthly_test_macro.csv", index=False)
 
 
 def annualize_monthly_rows(monthly_rows: pd.DataFrame, year: int = YEAR) -> pd.DataFrame:
@@ -84,6 +127,7 @@ def fetch_monthly_year(year: int = YEAR) -> pd.DataFrame:
     completed = 0
     frames = []
     rows_returned = 0
+    first_empty_probe = None
 
     print(f"=== MONTHLY COMTRADE FETCH: {year} (20 partners x 2 flows x 12 months) ===")
     for partner_code, partner_name in TOP_20_PARTNERS.items():
@@ -107,6 +151,18 @@ def fetch_monthly_year(year: int = YEAR) -> pd.DataFrame:
                     f"[{completed:03d}/{request_count}] {partner_name} ({partner_code}) "
                     f"| {period} | {flow} | Rows: {count} | Status: {status}"
                 )
+                if count == 0 and first_empty_probe is None:
+                    raw_status, raw_count = probe_monthly_count(fetcher, partner_code, period, flow)
+                    first_empty_probe = (period, flow, raw_status, raw_count)
+                    print(
+                        f"First empty monthly slice count response: period={period} flow={flow} "
+                        f"| HTTP status: {raw_status} | API count: {raw_count}"
+                    )
+                    if raw_status != 200 or raw_count is None:
+                        raise RuntimeError(
+                            f"Could not verify empty monthly response for {period} {flow}: "
+                            f"HTTP {raw_status}, API count {raw_count}"
+                        )
                 if count:
                     observed_periods = pd.to_numeric(data["period"], errors="coerce").dropna().astype(int).unique()
                     if set(observed_periods) != {int(period)}:
@@ -121,12 +177,17 @@ def fetch_monthly_year(year: int = YEAR) -> pd.DataFrame:
     print(f"Monthly requests completed: {completed}/{request_count}")
     print(f"Monthly Comtrade data rows returned: {rows_returned}")
     print(f"2026 months with rows: {months}")
+    if rows_returned == 0 and first_empty_probe is not None:
+        period, flow, raw_status, raw_count = first_empty_probe
+        print(
+            f"Empty-result verification: exact {period} {flow} monthly count query "
+            f"returned HTTP {raw_status}, API count {raw_count}."
+        )
     return monthly
 
 
 def run_monthly_feature_test(year: int = YEAR) -> tuple[int, int, int]:
     """Build an isolated feature matrix with available monthly data annualized."""
-    fetch_and_verify_all()
     monthly = fetch_monthly_year(year)
     annualized = annualize_monthly_rows(monthly, year)
 
@@ -142,10 +203,13 @@ def run_monthly_feature_test(year: int = YEAR) -> tuple[int, int, int]:
     combined.to_parquet(test_raw_path, index=False)
 
     feature_path = Path("data/processed/trade_features.parquet")
-    matrix = build_trade_features(
-        comtrade_parquet=str(test_raw_path),
-        output_parquet=str(feature_path),
-    )
+    with tempfile.TemporaryDirectory(prefix="monthly-comtrade-macro-") as macro_dir:
+        create_test_macro_fixture(macro_dir)
+        matrix = build_trade_features(
+            comtrade_parquet=str(test_raw_path),
+            forex_dir=macro_dir,
+            output_parquet=str(feature_path),
+        )
     feature_2026 = matrix[pd.to_numeric(matrix["period"]).astype(int) == int(year)]
     annual_rows = len(annualized)
     feature_rows = len(feature_2026)
