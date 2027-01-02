@@ -119,6 +119,18 @@ def annualize_monthly_rows(monthly_rows: pd.DataFrame, year: int = YEAR) -> pd.D
     return annual
 
 
+def combine_test_input_rows(base: pd.DataFrame, annualized: pd.DataFrame) -> pd.DataFrame:
+    """Concatenate test inputs and normalize period for a stable parquet schema."""
+    combined = pd.concat([base, annualized], ignore_index=True, sort=False)
+    period = pd.to_numeric(combined["period"], errors="raise")
+    if period.isna().any():
+        raise ValueError("Combined test input contains a missing period")
+    if not period.mod(1).eq(0).all():
+        raise ValueError("Combined test input contains a non-integer period")
+    combined["period"] = period.astype("int64")
+    return combined
+
+
 def fetch_monthly_year(year: int = YEAR) -> pd.DataFrame:
     """Fetch every 2026 month for India's top-20 partner/flow slices."""
     fetcher = ComtradeFetcher()
@@ -196,7 +208,7 @@ def run_monthly_feature_test(year: int = YEAR) -> tuple[int, int, int]:
     before_rows = len(base)
     before_periods = sorted(pd.to_numeric(base["period"]).astype(int).unique().tolist())
     base = base[pd.to_numeric(base["period"]).astype(int) != int(year)].copy()
-    combined = pd.concat([base, annualized], ignore_index=True, sort=False)
+    combined = combine_test_input_rows(base, annualized)
 
     test_raw_path = Path("data/raw/un_comtrade/monthly_2026_test_input.parquet")
     test_raw_path.parent.mkdir(parents=True, exist_ok=True)
